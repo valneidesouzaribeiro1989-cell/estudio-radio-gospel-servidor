@@ -41,9 +41,16 @@ const DESTINOS = {
   facebook: 'rtmps://live-api-s.facebook.com:443/rtmp/',
 };
 
+const NOMES_DESTINOS = { youtube: 'YouTube', facebook: 'Facebook', teste: 'teste 1', teste2: 'teste 2' };
+
 // Chave válida: letras, números e poucos sinais. Sem barra, espaço ou "?",
 // para ninguém conseguir montar outro endereço disfarçado de chave.
 const CHAVE_VALIDA = /^[A-Za-z0-9._\-~]{8,300}$/;
+
+// Nunca deixar um erro solto derrubar o servidor inteiro (foi o que deixou
+// o Render respondendo 502): registra e continua de pé.
+process.on('uncaughtException', (erro) => log(`Erro inesperado (servidor continua de pé): ${erro.message}`));
+process.on('unhandledRejection', (erro) => log(`Promessa rejeitada (servidor continua de pé): ${erro && erro.message}`));
 
 const inicioServidor = Date.now();
 const transmissoes = new Set(); // conexões ao vivo agora (sem guardar chave)
@@ -227,23 +234,59 @@ class LeitorWebSocket {
 
 // ---------- transmissão (ffmpeg -> YouTube/Facebook) ----------
 
-function argumentosFfmpeg(destino, chave, modo) {
-  const args = ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0'];
+function enderecoDestino(destino, chave) {
+  if (destino === 'teste' || destino === 'teste2') {
+    // Destinos de teste local: gravam num arquivo para medir a saída.
+    // Não vão para canal nenhum. Só existem com PERMITIR_TESTE=1.
+    return `/tmp/estudio-radio-gospel-${destino}.flv`;
+  }
+  return DESTINOS[destino] + chave;
+}
+
+function argumentosFfmpeg(destinos, modo) {
+  const args = ['-hide_banner', '-loglevel', 'error', '-y', '-thread_queue_size', '512', '-i', 'pipe:0'];
   if (modo === 'radio') {
     // Só voz: coloca uma imagem parada atrás para o YouTube/Facebook aceitarem.
-    args.push('-f', 'lavfi', '-i', 'color=c=0x101828:s=1280x720:r=30');
+    // O "-re" faz a imagem andar no ritmo do relógio (30 quadros por segundo
+    // de verdade). Sem ele, o ffmpeg gera a imagem correndo na frente da voz,
+    // acumula atraso/memória e o YouTube recebe rajada e depois buraco.
+    args.push('-re', '-f', 'lavfi', '-i', 'color=c=0x101828:s=1280x720:r=30');
     args.push('-map', '1:v', '-map', '0:a', '-shortest');
   }
+  // Leve de propósito: o plano grátis do Render tem pouca memória (512 MB).
+  // ultrafast + 1 thread + teto de 720p evitam o servidor cair por falta de memória.
+  //
+  // Ritmo constante (CBR) de verdade, como o YouTube pede: 720p a 30 quadros,
+  // quadro-chave a cada 2 segundos (-g 60, sem quadro-chave extra por cena) e
+  // 1800k de vídeo o tempo todo. O "nal-hrd=cbr" é o ponto principal: imagem
+  // parada (Modo Rádio) quase não gasta dados, e sem ele a transmissão saía
+  // com só ~150k no total — o YouTube reclamava "não está recebendo vídeo
+  // suficiente" e marcava a saúde como Ruim. Com ele, o ffmpeg completa o
+  // ritmo com enchimento e o YouTube recebe os ~1928k constantes (1800 de
+  // vídeo + 128 de voz) que ele recomenda para 720p.
   args.push(
-    '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
-    '-r', '30', '-g', '60', '-b:v', '2500k', '-maxrate', '2500k', '-bufsize', '5000k',
-    '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2'
+    '-vf', "fps=30,scale='min(1280,iw)':-2,format=yuv420p",
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '1',
+    '-r', '30', '-g', '60', '-keyint_min', '60', '-sc_threshold', '0',
+    '-b:v', '1800k', '-minrate', '1800k', '-maxrate', '1800k', '-bufsize', '1800k',
+    '-x264-params', 'nal-hrd=cbr:force-cfr=1',
+    // Voz contínua mesmo se a internet oscilar: preenche buraco pequeno de
+    // tempo em vez de deixar o som picotar/atrasar em relação à imagem.
+    '-af', 'aresample=async=1:first_pts=0',
+    '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2',
+    '-max_muxing_queue_size', '1024'
   );
-  if (destino === 'teste') {
-    // Destino de teste local: processa a mídia e joga fora. Não vai para canal nenhum.
-    args.push('-f', 'null', '-');
+  if (destinos.length === 1) {
+    args.push('-f', 'flv', enderecoDestino(destinos[0].destino, destinos[0].chave));
   } else {
-    args.push('-f', 'flv', DESTINOS[destino] + chave);
+    // YouTube + Facebook ao mesmo tempo: a imagem/voz é preparada UMA vez só
+    // (um ffmpeg, um encode) e o "tee" copia o mesmo fluxo para os dois
+    // lugares. Assim não pesa o dobro no Render grátis. Se um destino
+    // falhar, o "onfail=ignore" mantém o outro no ar.
+    const saidas = destinos
+      .map((d) => `[f=flv:onfail=ignore]${enderecoDestino(d.destino, d.chave)}`)
+      .join('|');
+    args.push('-f', 'tee', saidas);
   }
   return args;
 }
@@ -252,8 +295,9 @@ function tratarConexao(socket) {
   const conexao = {
     socket,
     ffmpeg: null,
-    chave: null, // só na memória, apagada ao encerrar
-    destino: null,
+    chaves: [], // só na memória, apagadas ao encerrar
+    destinos: [],
+    destinosFalharam: new Set(),
     iniciada: false,
     encerrada: false,
     bytesRecebidos: 0,
@@ -273,7 +317,7 @@ function tratarConexao(socket) {
       setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} }, 3000).unref();
       conexao.ffmpeg = null;
     }
-    conexao.chave = null;
+    conexao.chaves = [];
     if (motivo) log(`Transmissão encerrada (${motivo}). Ativas agora: ${transmissoes.size}.`);
   }
 
@@ -299,36 +343,75 @@ function tratarConexao(socket) {
     if (!compararSeguro(pedido.codigo, CODIGO_ACESSO)) {
       return recusar('Código de acesso errado. Confira o código e tente de novo.');
     }
-    // 2) destino conhecido
-    const destino = String(pedido.destino || '').toLowerCase();
-    const destinoOk = destino in DESTINOS || (destino === 'teste' && PERMITIR_TESTE);
-    if (!destinoOk) {
-      return recusar('Destino não aceito. Use YouTube ou Facebook.');
+    // 2) destinos e chaves: formato novo junta YouTube e Facebook
+    //    ({ chaves: { youtube, facebook } }, só os preenchidos) e o formato
+    //    antigo de um destino só ({ destino, chave }) continua valendo.
+    let pedidos = [];
+    if (pedido.chaves && typeof pedido.chaves === 'object') {
+      for (const destino of Object.keys(pedido.chaves)) {
+        const chave = String(pedido.chaves[destino] || '').trim();
+        if (chave) pedidos.push({ destino: String(destino).toLowerCase(), chave });
+      }
+    } else if (pedido.destino || pedido.chave) {
+      pedidos.push({
+        destino: String(pedido.destino || '').toLowerCase(),
+        chave: String(pedido.chave || '').trim(),
+      });
     }
-    // 3) chave com formato válido (só a chave, sem endereço junto)
-    const chave = String(pedido.chave || '').trim();
-    if (!CHAVE_VALIDA.test(chave)) {
-      return recusar('Chave de transmissão inválida. Cole só a chave do canal, sem o endereço junto.');
+    if (!pedidos.length) {
+      return recusar('Cole a chave de transmissão do YouTube, do Facebook, ou as duas, e tente de novo.');
     }
-    // 4) limite de transmissões ao mesmo tempo
+    for (const p of pedidos) {
+      const destinoOk = p.destino in DESTINOS || ((p.destino === 'teste' || p.destino === 'teste2') && PERMITIR_TESTE);
+      if (!destinoOk) {
+        return recusar('Destino não aceito. Use YouTube ou Facebook.');
+      }
+      // chave com formato válido (só a chave, sem endereço junto)
+      if (!CHAVE_VALIDA.test(p.chave)) {
+        return recusar(`Chave de transmissão do ${NOMES_DESTINOS[p.destino]} inválida. Cole só a chave do canal, sem o endereço junto.`);
+      }
+    }
+    // 3) limite de transmissões ao mesmo tempo
     if (transmissoes.size >= MAX_TRANSMISSOES) {
       return recusar('O servidor de teste está cheio agora. Tente de novo daqui a pouco.');
     }
     const modo = pedido.modo === 'radio' ? 'radio' : 'camera';
 
-    conexao.chave = chave;
-    conexao.destino = destino;
+    conexao.chaves = pedidos.map((p) => p.chave);
+    conexao.destinos = pedidos.map((p) => p.destino);
     conexao.iniciada = true;
     transmissoes.add(conexao);
 
-    const ffmpeg = spawn('ffmpeg', argumentosFfmpeg(destino, chave, modo), {
+    const ffmpeg = spawn('ffmpeg', argumentosFfmpeg(pedidos, modo), {
       stdio: ['pipe', 'ignore', 'pipe'],
     });
     conexao.ffmpeg = ffmpeg;
 
     ffmpeg.stderr.on('data', (pedaco) => {
-      const texto = esconderChave(pedaco.toString(), conexao.chave).trim();
-      if (texto) log(`ffmpeg (${destino}): ${texto.slice(0, 300)}`);
+      let texto = pedaco.toString();
+      for (const chave of conexao.chaves) texto = esconderChave(texto, chave);
+      texto = texto.trim();
+      if (!texto) return;
+      log(`ffmpeg (${conexao.destinos.join('+')}): ${texto.slice(0, 300)}`);
+      // Um destino caiu mas o outro continua (tee com onfail=ignore):
+      // avisa o aplicativo qual falhou, em português simples, sem encerrar.
+      if (conexao.destinos.length > 1) {
+        for (const destino of conexao.destinos) {
+          const marca = destino === 'youtube' ? 'a.rtmp.youtube.com'
+            : destino === 'facebook' ? 'live-api-s.facebook.com'
+            : `estudio-radio-gospel-${destino}.flv`;
+          if (texto.includes(marca) && !conexao.destinosFalharam.has(destino)) {
+            conexao.destinosFalharam.add(destino);
+            const outros = conexao.destinos.filter((d) => d !== destino && !conexao.destinosFalharam.has(d));
+            enviarJson(socket, {
+              tipo: 'aviso',
+              mensagem: outros.length
+                ? `A live caiu no ${NOMES_DESTINOS[destino]}, mas continua no ${outros.map((d) => NOMES_DESTINOS[d]).join(' e ')}. Confira a chave do ${NOMES_DESTINOS[destino]} depois da live.`
+                : `A live caiu no ${NOMES_DESTINOS[destino]}.`,
+            });
+          }
+        }
+      }
     });
     ffmpeg.on('error', (erro) => {
       enviarJson(socket, { tipo: 'erro', mensagem: 'O servidor não conseguiu iniciar a transmissão. O ffmpeg está instalado?' });
@@ -360,7 +443,7 @@ function tratarConexao(socket) {
 
     renovarTimerSemDados();
     enviarJson(socket, { tipo: 'pronto', mensagem: 'Servidor pronto. Pode mandar a imagem e a voz.' });
-    log(`Transmissão iniciada para ${destino} (modo ${modo}). Ativas agora: ${transmissoes.size}.`);
+    log(`Transmissão iniciada para ${conexao.destinos.join(' + ')} (modo ${modo}). Ativas agora: ${transmissoes.size}.`);
   }
 
   new LeitorWebSocket(
@@ -503,11 +586,11 @@ botao.onclick = async () => {
       const msg = JSON.parse(ev.data);
       falar(msg.mensagem || '');
       if (msg.tipo === 'pronto') {
-        gravador = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8,opus', videoBitsPerSecond: 2500000 });
+        gravador = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8,opus', videoBitsPerSecond: 1800000 });
         gravador.ondataavailable = async (e) => {
           if (e.data.size && ws && ws.readyState === 1) ws.send(await e.data.arrayBuffer());
         };
-        gravador.start(1000);
+        gravador.start(250);
         botao.textContent = 'Encerrar transmissão';
         botao.className = 'parar';
       }
@@ -537,6 +620,18 @@ function parar(avisar = true) {
 
 const servidor = http.createServer((req, res) => {
   const caminho = (req.url || '/').split('?')[0];
+  /* O aplicativo acorda o servidor chamando /estado de outra origem
+     (a tela interna do APK). Sem este cabeçalho, o navegador bloqueia
+     a leitura da resposta e o aplicativo acha que está fora do ar. */
+  if (caminho === '/estado') {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+  }
   if (caminho === '/' || caminho === '/estado.html') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(paginaEstado());
