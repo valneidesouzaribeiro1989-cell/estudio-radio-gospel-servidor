@@ -1,0 +1,1 @@
+{"description":"Servidor relay de teste do Estúdio Rádio Gospel: recebe imagem/voz do aplicativo e repassa para YouTube/Facebook via RTMP.","engines":{"node":">=18"},"name":"estudio-radio-gospel-servidor","private":true,"scripts":{"start":"node server.js","test":"node teste.js"},"version":"0.1.0"}

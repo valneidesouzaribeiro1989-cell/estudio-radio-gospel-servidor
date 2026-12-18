@@ -1,0 +1,17 @@
+# Estúdio Rádio Gospel — servidor de teste no Render grátis
+# Se criar pelo caminho "Blueprint", o Render lê este arquivo sozinho.
+# Se criar como "Web Service" comum, ele acha o Dockerfile do mesmo jeito.
+services:
+  - type: web
+    name: estudio-radio-gospel-servidor
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /estado
+    envVars:
+      # Código de acesso: o Ney inventa e cola direto no Render.
+      # Nunca mandar esse código no chat.
+      - key: CODIGO_ACESSO
+        sync: false
+      - key: MAX_TRANSMISSOES
+        value: "2"
